@@ -19,6 +19,10 @@
  * or by hand:
  *
  *   node scripts/updateDownloadCount.js
+ *
+ * GitHub's file server is briefly unavailable now and then (a 503 failed the
+ * sister plugin Print Section's run of 2026-12-25), so the download is tried
+ * a few times before the run is allowed to fail.
  */
 'use strict';
 
@@ -27,6 +31,10 @@ const path = require('path');
 
 const STATS_URL =
   'https://raw.githubusercontent.com/obsidianmd/obsidian-releases/master/community-plugin-stats.json';
+
+// Pauses between attempts, in seconds: four attempts over about two minutes.
+const RETRY_PAUSES = [10, 30, 90];
+const ATTEMPT_TIMEOUT_MS = 30000;
 
 const root = path.join(__dirname, '..');
 const outputFile = path.join(root, 'stats', 'downloads.json');
@@ -47,15 +55,43 @@ function previousCount() {
   }
 }
 
+const pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+
+// A busy or broken server, a dropped connection, a timeout or a file cut short
+// may all be gone a moment later. Any other refusal (a 404, say) means the
+// address is wrong, and asking again would only delay the report.
+async function readStats(wait = pause) {
+  for (let attempt = 1; ; attempt += 1) {
+    let problem;
+    try {
+      const response = await fetch(STATS_URL, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(ATTEMPT_TIMEOUT_MS),
+      });
+      if (response.ok) {
+        return await response.json();
+      }
+      problem = new Error(`stats file returned ${response.status}`);
+      problem.permanent = response.status < 500 && response.status !== 429;
+    } catch (error) {
+      problem = error;
+    }
+    if (problem.permanent) {
+      throw problem;
+    }
+    if (attempt > RETRY_PAUSES.length) {
+      throw new Error(`${problem.message} (after ${attempt} attempts)`);
+    }
+    const seconds = RETRY_PAUSES[attempt - 1];
+    console.log(`Attempt ${attempt} failed: ${problem.message}; retrying in ${seconds} s.`);
+    await wait(seconds);
+  }
+}
+
 async function main() {
   const plugin = pluginId();
 
-  const response = await fetch(STATS_URL, { headers: { Accept: 'application/json' } });
-  if (!response.ok) {
-    throw new Error(`stats file returned ${response.status}`);
-  }
-
-  const entry = (await response.json())[plugin];
+  const entry = (await readStats())[plugin];
   if (!entry) {
     throw new Error(`${plugin} is not listed in the stats file`);
   }
@@ -88,7 +124,11 @@ async function main() {
   console.log(`${plugin}: ${previous === null ? 'first run, ' : `was ${previous}, `}now ${downloads}`);
 }
 
-main().catch((error) => {
-  console.error(`updateDownloadCount: ${error.message}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`updateDownloadCount: ${error.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { readStats, RETRY_PAUSES };
